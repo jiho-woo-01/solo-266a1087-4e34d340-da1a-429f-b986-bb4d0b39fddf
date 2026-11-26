@@ -141,6 +141,15 @@
   }
   .toast.show { opacity: 1; transform: translateY(0); }
   .toast.err { border-color: rgba(255,107,107,.6); color: #ffc4c4; }
+  .delist-tags { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .delist-tag {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: rgba(255,107,107,.10); border: 1px solid rgba(255,107,107,.35);
+    color: #ffc4c4; border-radius: 999px; padding: 3px 10px;
+    font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .delist-tag .dot { font-weight: 700; }
+  .delist-meta { color: var(--muted); font-size: 12px; margin-top: 10px; }
 </style>
 </head>
 <body>
@@ -172,6 +181,17 @@
   </section>
 
   <section id="switch-banner"></section>
+
+  <section class="card">
+    <h2>运维手册下架</h2>
+    <form id="delist-form" class="row">
+      <input id="delist-input" type="text" placeholder="输入有误手册的文档编号，例如：DOC-027" maxlength="100" autocomplete="off" style="min-width:280px;flex:0 1 360px;" />
+      <button type="submit" class="danger" id="btn-delist">下架该手册</button>
+      <span class="hint">下架即时生效并持久化，网关重启后仍然有效；不等待在途搜索结束。</span>
+    </form>
+    <div class="delist-meta">已下架编号（共 <b id="delist-count">0</b> 篇）：</div>
+    <div class="delist-tags" id="delist-tags"><span class="empty">暂无下架手册。</span></div>
+  </section>
 
   <section class="card">
     <h2>提交搜索词（旧版响应立即返回）</h2>
@@ -391,6 +411,19 @@ function updateHeader(state, round) {
   $("btn-search").disabled = false;
 }
 
+function renderDelist(state) {
+  const ids = state.delisted_doc_ids || [];
+  $("delist-count").textContent = ids.length;
+  const box = $("delist-tags");
+  if (!ids.length) {
+    box.innerHTML = `<span class="empty">暂无下架手册。</span>`;
+    return;
+  }
+  box.innerHTML = ids
+    .map((id) => `<span class="delist-tag"><span class="dot">⊘</span>${esc(id)}</span>`)
+    .join("");
+}
+
 async function refresh() {
   try {
     const state = await api("/api/state");
@@ -401,6 +434,7 @@ async function refresh() {
       : state.current_round;
     updateHeader(state, round);
     renderRoundList(state);
+    renderDelist(state);
     renderBanner(round);
     renderCounts(round);
     renderRequests(round);
@@ -507,7 +541,35 @@ async function applyDelay() {
   } catch (err) { toast(err.message, true); }
 }
 
+async function submitDelist(event) {
+  event.preventDefault();
+  const input = $("delist-input");
+  const docId = input.value.trim();
+  if (!docId) { toast("请输入文档编号", true); return; }
+  const btn = $("btn-delist");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/delist", {
+      method: "POST",
+      body: JSON.stringify({ doc_id: docId }),
+    });
+    toast(
+      res.added
+        ? `已下架 ${res.doc_id}，当前共 ${res.delisted_doc_ids.length} 篇`
+        : `${res.doc_id} 已在下架名单中，当前共 ${res.delisted_doc_ids.length} 篇`
+    );
+    input.value = "";
+    refresh();
+  } catch (err) {
+    toast(`下架失败：${err.message}`, true);
+  } finally {
+    btn.disabled = false;
+    input.focus();
+  }
+}
+
 $("search-form").addEventListener("submit", submitSearch);
+$("delist-form").addEventListener("submit", submitDelist);
 $("btn-new-round").addEventListener("click", openRound);
 $("btn-seal").addEventListener("click", sealRound);
 $("btn-delay").addEventListener("click", applyDelay);

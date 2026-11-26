@@ -63,6 +63,10 @@ class SearchRecord:
     legacy_doc_ids: Optional[List[str]] = None
     legacy_results: Optional[List[dict]] = None
     legacy_error: Optional[str] = None
+    # Withdrawal list frozen at the moment the legacy response was delivered;
+    # the shadow comparison reuses exactly this snapshot, even if more manuals
+    # get withdrawn while the shadow call is still running.
+    delisted_snapshot: Optional[List[str]] = None
     shadow: ShadowOutcome = field(default_factory=ShadowOutcome)
 
     @property
@@ -90,6 +94,7 @@ class SearchRecord:
             "status": self.status,
             "status_label": STATUS_LABELS.get(self.status, self.status),
             "delay_ms": self.delay_ms,
+            "delisted_doc_ids": list(self.delisted_snapshot or []),
             "legacy": {
                 "ok": legacy_ok,
                 "doc_ids": self.legacy_doc_ids or [],
@@ -279,6 +284,7 @@ class GatewayState:
         legacy_doc_ids: Optional[List[str]] = None,
         legacy_results: Optional[List[dict]] = None,
         legacy_error: Optional[str] = None,
+        delisted_snapshot: Optional[List[str]] = None,
     ) -> Optional[SearchRecord]:
         """Append a record to the round and try to reserve a shadow slot.
 
@@ -300,6 +306,7 @@ class GatewayState:
                 legacy_doc_ids=legacy_doc_ids,
                 legacy_results=legacy_results,
                 legacy_error=legacy_error,
+                delisted_snapshot=list(delisted_snapshot or []),
             )
             round_obj.requests.append(record)
 

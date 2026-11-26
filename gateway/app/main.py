@@ -30,7 +30,13 @@ from pydantic import BaseModel, Field
 
 from .compare import compare_doc_ids
 from .config import Settings
-from .search_client import HttpSearchBackend, SearchBackendError, extract_doc_ids
+from .delist import DelistStore, DelistStoreError
+from .search_client import (
+    HttpSearchBackend,
+    SearchBackendError,
+    apply_delist,
+    extract_doc_ids,
+)
 from .state import (
     FAILED,
     MATCHED,
@@ -53,15 +59,22 @@ class DelayUpdate(BaseModel):
     delay_ms: int = Field(..., ge=0, le=60_000)
 
 
+class DelistSubmission(BaseModel):
+    doc_id: str = Field(..., min_length=1, max_length=100)
+
+
 def create_app(
     settings: Optional[Settings] = None,
     transport: Optional[httpx.AsyncBaseTransport] = None,
+    delist_store: Optional[DelistStore] = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     state = GatewayState(
         max_inflight=settings.max_inflight,
         default_delay_ms=settings.default_delay_ms,
     )
+    # Persistent withdrawal list; survives gateway restarts via DELIST_PATH.
+    delist = delist_store or DelistStore(settings.delist_path)
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -91,6 +104,14 @@ def create_app(
         # the configured budget plus the requested delay.
         return (settings.shadow_timeout_ms + delay_ms) / 1000.0
 
+    def fetch_size(withdrawn: frozenset) -> int:
+        # Ask for the visible page plus one match per withdrawn document, so the
+        # filtered page can still be filled back up to the comparison limit.
+        return min(
+            settings.backend_fetch_limit,
+            settings.comparison_limit + len(withdrawn),
+        )
+
     async def run_shadow(
         backend: HttpSearchBackend,
         round_id: str,
@@ -99,6 +120,7 @@ def create_app(
         limit: int,
         delay_ms: int,
         legacy_doc_ids: List[str],
+        withdrawn: frozenset,
     ) -> None:
         current_task = asyncio.current_task()
         status = FAILED
@@ -107,13 +129,18 @@ def create_app(
         detail = None
         error = None
         try:
-            payload = await backend.search(
+            # Size the call from the frozen delivery snapshot, not whatever the
+            # withdrawal list looks like now.
+            raw = await backend.search(
                 "candidate",
                 query,
-                limit,
+                fetch_size(withdrawn),
                 delay_ms=delay_ms,
                 timeout_s=shadow_timeout_s(delay_ms),
             )
+            # Reuse the exact withdrawal list that was active when the legacy
+            # response was delivered, so the comparison stays apples-to-apples.
+            payload = apply_delist(raw, withdrawn, limit)
             candidate_results = payload["results"]
             candidate_doc_ids = extract_doc_ids(payload)
             comparison = compare_doc_ids(legacy_doc_ids, candidate_doc_ids)
@@ -158,6 +185,7 @@ def create_app(
     async def get_state():
         snapshot = state.state()
         snapshot["comparison_limit"] = settings.comparison_limit
+        snapshot["delisted_doc_ids"] = delist.list_ids()
         return snapshot
 
     @app.get("/api/rounds")
@@ -198,6 +226,33 @@ def create_app(
         value = state.set_shadow_delay(update.delay_ms)
         return {"shadow_delay_ms": value}
 
+    @app.get("/api/delist")
+    async def list_delisted():
+        return {"delisted_doc_ids": delist.list_ids()}
+
+    @app.post("/api/delist")
+    async def withdraw_doc(update: DelistSubmission):
+        """Withdraw a manual by document id.
+
+        The list is persisted before the in-memory copy changes, so a failed
+        save returns an error and searches keep using the previous list.  The
+        endpoint never waits on search traffic; slow shadow queries are
+        unaffected and simply keep their own frozen snapshot.
+        """
+        doc_id = update.doc_id.strip()
+        if not doc_id:
+            raise HTTPException(status_code=422, detail="文档编号不能为空")
+        try:
+            added, ids = delist.add(doc_id)
+        except DelistStoreError as exc:
+            # Persistence failed: the active list is deliberately unchanged.
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return {
+            "doc_id": doc_id,
+            "added": added,
+            "delisted_doc_ids": ids,
+        }
+
     @app.get("/api/health")
     async def health(request: Request):
         backend: HttpSearchBackend = request.app.state.backend
@@ -228,17 +283,41 @@ def create_app(
         backend: HttpSearchBackend = request.app.state.backend
 
         # 1) Legacy call, synchronously: the browser gets this response.
+        # The withdrawal list is frozen at delivery time.  Each call is sized
+        # from that snapshot (visible page + one spare per withdrawn doc) so
+        # withdrawn manuals can be removed and the page filled back up in the
+        # same order.  If another withdrawal lands while the HTTP call is in
+        # flight, re-fetch once with the larger size rather than underfilling.
         legacy_doc_ids: Optional[List[str]] = None
         legacy_results = None
         legacy_error: Optional[str] = None
-        try:
-            payload = await backend.search(
-                "legacy", query, settings.comparison_limit
+        withdrawn = delist.snapshot()
+        payload = None
+        for _ in range(2):
+            size = fetch_size(withdrawn)
+            try:
+                raw = await backend.search("legacy", query, size)
+            except SearchBackendError as exc:
+                legacy_error = str(exc)
+                break
+            delivered_snapshot = delist.snapshot()
+            payload = apply_delist(
+                raw, delivered_snapshot, settings.comparison_limit
             )
+            full_page = len(payload["results"]) >= settings.comparison_limit
+            backend_exhausted = len(raw.get("results", [])) < size
+            # A short page is acceptable only when the backend itself ran out
+            # of matches; otherwise a newer withdrawal must be topped up.
+            if delivered_snapshot == withdrawn or full_page or backend_exhausted:
+                withdrawn = delivered_snapshot
+                legacy_results = payload["results"]
+                legacy_doc_ids = extract_doc_ids(payload)
+                break
+            withdrawn = delivered_snapshot  # race: retry with the larger size
+        if legacy_doc_ids is None and legacy_error is None and payload is not None:
+            # Another withdrawal raced during the retry: keep the latest page.
             legacy_results = payload["results"]
             legacy_doc_ids = extract_doc_ids(payload)
-        except SearchBackendError as exc:
-            legacy_error = str(exc)
 
         # 2) Record the request and reserve a shadow slot (atomic, under lock).
         delay_ms = state.snapshot_settings()["shadow_delay_ms"]
@@ -249,6 +328,7 @@ def create_app(
             legacy_doc_ids=legacy_doc_ids,
             legacy_results=legacy_results,
             legacy_error=legacy_error,
+            delisted_snapshot=sorted(withdrawn),
         )
         if record is None:
             raise HTTPException(
@@ -267,6 +347,7 @@ def create_app(
                         settings.comparison_limit,
                         delay_ms,
                         legacy_doc_ids,
+                        withdrawn,
                     )
                 )
             except Exception:
@@ -282,6 +363,7 @@ def create_app(
             "request_id": record.id,
             "seq": record.seq,
             "query": query,
+            "delisted_doc_ids": sorted(withdrawn),
             "legacy": {
                 "doc_ids": legacy_doc_ids or [],
                 "results": legacy_results or [],

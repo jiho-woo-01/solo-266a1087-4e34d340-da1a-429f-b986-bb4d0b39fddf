@@ -42,6 +42,11 @@ services:
       # Long enough that a deliberately slowed new build can still answer.
       SHADOW_TIMEOUT_MS: "8000"
       LEGACY_TIMEOUT_MS: "5000"
+      # Withdrawal list is written here; the named volume keeps it across
+      # gateway restarts and rebuilds.
+      DELIST_PATH: /data/delist.json
+    volumes:
+      - gateway-data:/data
     ports:
       - "8000:8000"
     healthcheck:
@@ -49,3 +54,6 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+
+volumes:
+  gateway-data:

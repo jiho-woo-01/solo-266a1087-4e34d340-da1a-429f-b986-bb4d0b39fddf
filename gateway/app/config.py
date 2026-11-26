@@ -1,6 +1,7 @@
 """Gateway configuration, read from environment variables."""
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 
 def _int_env(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -23,6 +24,11 @@ class Settings:
     legacy_timeout_ms: int
     comparison_limit: int
     default_delay_ms: int
+    delist_path: str
+    # The search backends are asked for more matches than the page shows so
+    # withdrawn documents can be removed and the remaining results can still
+    # fill a full top-N page.  50 matches the backends' own hard maximum.
+    backend_fetch_limit: int = 50
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -39,4 +45,10 @@ class Settings:
             legacy_timeout_ms=_int_env("LEGACY_TIMEOUT_MS", 5000, 100, 60_000),
             comparison_limit=_int_env("COMPARISON_LIMIT", 10, 1, 50),
             default_delay_ms=_int_env("SHADOW_DEFAULT_DELAY_MS", 1500, 0, 60_000),
+            delist_path=os.getenv(
+                "DELIST_PATH",
+                # Default keeps state next to the code for local, non-Docker
+                # runs; docker compose points this at a mounted volume instead.
+                str(Path(__file__).resolve().parent.parent / "data" / "delist.json"),
+            ),
         )

@@ -100,3 +100,26 @@ def extract_doc_ids(payload: dict) -> list:
             raise SearchBackendError("搜索结果项缺少 doc_id")
         doc_ids.append(item["doc_id"])
     return doc_ids
+
+
+def apply_delist(payload: dict, withdrawn: frozenset, limit: int) -> dict:
+    """Remove withdrawn documents while preserving the backend's ranking.
+
+    The backends are asked for extra matches so the filtered list can still be
+    topped up to ``limit`` entries, always in the original ranking order.
+    """
+    results = payload.get("results")
+    if not isinstance(results, list):
+        raise SearchBackendError("搜索服务响应缺少 results 列表")
+    kept = [
+        item
+        for item in results
+        if isinstance(item, dict)
+        and isinstance(item.get("doc_id"), str)
+        and item["doc_id"] not in withdrawn
+    ][:limit]
+    filtered = dict(payload)
+    filtered["results"] = kept
+    filtered["count"] = len(kept)
+    filtered["delisted_count"] = len(results) - len(kept)
+    return filtered
